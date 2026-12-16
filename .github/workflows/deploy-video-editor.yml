@@ -29,7 +29,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: video-editor-publish
+  # Per ref: only main runs publish now, so a queued main run must not be displaced by pull request runs.
+  group: video-editor-publish-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -72,8 +73,13 @@ jobs:
   publish:
     name: Publish immutable package artifact
     needs: build-test
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    # Publish only from main: on merge (push) or a manual run on main. Pull requests stop at build-test.
+    # The deploy role's trust policy accepts main-branch runs only, so other refs could not publish anyway.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC token for the AWS deploy role (no static keys)
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -104,12 +110,18 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "package-name=${PACKAGE_NAME}" >> "$GITHUB_OUTPUT"
 
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          # Stored as a secret because this repository is public and the ARN contains the account id.
+          role-to-assume: ${{ secrets.EDITOR_DEPLOY_ROLE_ARN }}
+          role-session-name: video-editor-publish-${{ github.run_id }}
+          aws-region: ap-northeast-2
+          mask-aws-account-id: true
+
       - name: Check immutable package
         id: immutable
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.EDITOR_S3_ACCESS_KEY }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.EDITOR_S3_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ap-northeast-2
           PACKAGE_NAME: ${{ steps.pack.outputs.package-name }}
         run: |
           set -euo pipefail
@@ -117,7 +129,9 @@ jobs:
           LOCAL_PACKAGE="dist/${PACKAGE_NAME}"
           REMOTE_PACKAGE="${RUNNER_TEMP}/${PACKAGE_NAME}"
 
-          if aws s3api head-object --bucket "${S3_BUCKET}" --key "${PACKAGE_KEY}" >/dev/null 2>&1; then
+          # Only a 404 means "not published yet". A permission or network error must not look like a new
+          # version, or the upload step would overwrite a version that consumers pin by integrity hash.
+          if HEAD_ERROR="$(aws s3api head-object --bucket "${S3_BUCKET}" --key "${PACKAGE_KEY}" 2>&1 >/dev/null)"; then
             aws s3 cp "s3://${S3_BUCKET}/${PACKAGE_KEY}" "${REMOTE_PACKAGE}" >/dev/null
             LOCAL_INTEGRITY="sha512-$(openssl dgst -sha512 -binary "${LOCAL_PACKAGE}" | base64 -w 0)"
             REMOTE_INTEGRITY="sha512-$(openssl dgst -sha512 -binary "${REMOTE_PACKAGE}" | base64 -w 0)"
@@ -127,16 +141,15 @@ jobs:
               exit 1
             fi
             echo "package-exists=true" >> "$GITHUB_OUTPUT"
-          else
+          elif [[ "${HEAD_ERROR}" == *"(404)"* ]]; then
             echo "package-exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Could not check whether ${PACKAGE_KEY} is already published (the error was not a 404). Refusing to upload."
+            exit 1
           fi
 
       - name: Upload package and runtime
         if: steps.immutable.outputs.package-exists != 'true'
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.EDITOR_S3_ACCESS_KEY }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.EDITOR_S3_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ap-northeast-2
         run: |
           set -euo pipefail
           TARGET="s3://${S3_BUCKET}/${S3_PREFIX}/${{ steps.pack.outputs.version }}"
